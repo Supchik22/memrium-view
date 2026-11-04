@@ -1,4 +1,5 @@
-//! Memrium View: an image viewer built on Chebrium. Pictures are decoded on a worker thread (the neighbours too, so
+//! Memrium View: an image viewer built on Chebrium. The picture itself is drawn by the graphics card (a layer under the
+//! controls). Pictures are decoded on a worker thread (the neighbours too, so
 //! the next one is already there), zoom glides towards the pointer, and the controls fade away when you stop moving.
 
 use chebrium::app::{self, App, Config, Decorations, Host, Waker};
@@ -11,6 +12,7 @@ use chebrium::input::{Key, KeyMods};
 use chebrium::picture::Pic;
 use chebrium::style::Style;
 use chebrium::ui::{inside, Ui};
+use chebrium::widgets::{self, round_button, Round};
 use memrium_de::fsops;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod lift;
+mod text;
+
 const BG: [f32; 3] = [0.075, 0.078, 0.09];
 const EXTS: [&str; 11] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "ico", "svg", "jfif"];
 const K_ZOOM: u64 = 70_000;
@@ -26,6 +31,8 @@ const K_PAN_X: u64 = 70_001;
 const K_PAN_Y: u64 = 70_002;
 const K_UI: u64 = 70_003;
 const K_FADE: u64 = 70_004;
+const K_LIFT: u64 = 70_005;
+const K_HOVER: u64 = 70_006;
 const IDLE: Duration = Duration::from_millis(2500);
 /// decoded pictures kept around (the current one and its neighbours), by memory
 const CACHE_BYTES: usize = 192 << 20;
@@ -143,18 +150,29 @@ struct Viewer {
     note: String,
     /// the right-click menu: where it was opened
     ctx: Option<[f32; 2]>,
+    /// Alt + drag: an object lifted out of the picture
+    lift: lift::Lift,
+    /// where the picture was drawn last frame: its id, the rectangle (logical px) and its size (px)
+    view_map: Option<(u64, [f32; 4], [f32; 2])>,
+    /// the lifted object the glide in was started for
+    lift_seen: Option<Instant>,
+    /// Live Text: the text read from the pictures, and what of it is selected
+    live: text::LiveText,
+    /// when the picture on show came up (its text is read once it has stayed a moment)
+    shown_at: Instant,
 }
 
 impl Viewer {
     fn new(arg: Option<PathBuf>) -> Viewer {
         let (tx, rx) = channel();
+        let missing = arg.as_ref().filter(|p| !p.exists()).map(|p| p.display().to_string());
         let (files, index) = match arg {
             Some(p) if p.is_dir() => (pictures_in(&p), 0),
             Some(p) => {
                 let dir = p.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
                 let mut files = pictures_in(if dir.as_os_str().is_empty() { Path::new(".") } else { &dir });
-                // a file with an unusual extension is still opened when it was named
-                if !files.contains(&p) {
+                // a file with an unusual extension is still opened when it was named (one that is not there is not)
+                if !files.contains(&p) && p.is_file() {
                     files.push(p.clone());
                 }
                 let i = files.iter().position(|f| f == &p).unwrap_or(0);
@@ -185,7 +203,15 @@ impl Viewer {
             title: String::new(),
             note: String::new(),
             ctx: None,
+            lift: lift::Lift::new(),
+            view_map: None,
+            lift_seen: None,
+            live: text::LiveText::new(),
+            shown_at: Instant::now(),
         };
+        if let Some(m) = missing {
+            v.note = trf("Not found: {}", &[m]);
+        }
         v.want_around();
         v
     }
@@ -324,14 +350,9 @@ impl Viewer {
     }
 }
 
+/// A round white button on the glass pill over the picture; `on` puts it on the accent.
 fn icon_button(ui: &mut Ui<'_>, cx: f32, cy: f32, icon: &str, alpha: f32, on: bool) -> bool {
-    let r = [cx - 17.0, cy - 17.0, 34.0, 34.0];
-    let hov = alpha > 0.3 && ui.hit(r);
-    let key = ui.id() * 64;
-    let wash = ui.ease(key, if hov { 1.0 } else { 0.0 }, 22.0);
-    ui.fill(r, 17.0, if on { ui.accent } else { [1.0; 3] }, (if on { 0.35 } else { 0.0 } + 0.16 * wash) * alpha);
-    ui.glyph(cx, cy, 18.0, icon, [1.0; 3], 0.95 * alpha);
-    ui.click && hov && alpha > 0.3
+    round_button(ui, cx, cy, icon, Round::light(34.0).glyph(18.0).alpha(alpha).on(on))
 }
 
 fn human(bytes: u64) -> String {
@@ -358,7 +379,7 @@ impl App for Viewer {
     fn menus(&self) -> Vec<Menu> {
         vec![
             Menu::new("File", vec![Item::new(1, "Move to Trash").key("Delete"), Item::sep(), Item::new(2, "Close").key("Q")]),
-            Menu::new("Edit", vec![Item::new(30, "Copy Picture").key("Ctrl+C").enabled(self.current().is_some()), Item::new(31, "Copy File Path").enabled(self.current().is_some())]),
+            Menu::new("Edit", vec![Item::new(30, "Copy Picture").key("Ctrl+C").enabled(self.current().is_some()), Item::new(32, "Copy Text").enabled(self.shown.and_then(|id| self.live.lines(id)).is_some_and(|l| !l.is_empty())), Item::new(31, "Copy File Path").enabled(self.current().is_some())]),
             Menu::new(
                 "View",
                 vec![
@@ -378,7 +399,33 @@ impl App for Viewer {
         ]
     }
 
-    fn raw_pointer(&mut self, event: &app::PointerEvt, _mods: &app::Modifiers, host: &mut Host) -> bool {
+    fn raw_pointer(&mut self, event: &app::PointerEvt, mods: &app::Modifiers, host: &mut Host) -> bool {
+        // Alt + press on the picture lifts the object under the pointer; the release is then ours too
+        match event.kind {
+            app::PointerKind::Press { button: 0x110, .. } if mods.alt => {
+                let pic = self.current().and_then(|p| self.cache.get(p)).cloned();
+                if let (Some(pic), Some((id, dest, size))) = (pic, self.view_map) {
+                    if id == pic.id && inside(event.pos, dest) {
+                        let at = [(event.pos[0] - dest[0]) / dest[2] * size[0], (event.pos[1] - dest[1]) / dest[3] * size[1]];
+                        let stem = self.current().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "picture".into());
+                        let name = format!("{stem} ({})", tr("object"));
+                        let waker = self.waker.clone();
+                        self.lift.press(&pic, at, event.pos, name, mods.shift, &waker);
+                        self.lift_seen = None;
+                        host.redraw = true;
+                        return true;
+                    }
+                }
+            }
+            app::PointerKind::Release { button: 0x110 } if self.lift.release() => {
+                host.redraw = true;
+                return true;
+            }
+            app::PointerKind::Motion => {
+                self.lift.motion(event.pos);
+            }
+            _ => {}
+        }
         // the right button opens the menu where the pointer is
         if let app::PointerKind::Press { button: 0x111, .. } = event.kind {
             self.ctx = if self.current().is_some() { Some(event.pos) } else { None };
@@ -406,6 +453,7 @@ impl App for Viewer {
             23 => Key::End,
             30 => return self.copy_picture(host),
             31 => return self.copy_path(host),
+            32 => return self.copy_text(host),
             _ => return,
         };
         self.key(key, KeyMods::default(), host);
@@ -414,6 +462,18 @@ impl App for Viewer {
     fn key(&mut self, key: Key, mods: KeyMods, host: &mut Host) {
         host.redraw = true;
         self.touch();
+        if key == Key::Esc && (self.lift.lifted.is_some() || self.lift.waiting()) {
+            self.lift.cancel();
+            return;
+        }
+        if key == Key::Esc && self.live.sel.is_some() {
+            self.live.sel = None;
+            return;
+        }
+        // with text selected, Ctrl+C copies the text, not the picture
+        if mods.ctrl && key == Key::Char('c') && self.live.selected().is_some() {
+            return self.copy_text(host);
+        }
         if mods.ctrl && key == Key::Char('c') {
             return self.copy_picture(host);
         }
@@ -457,6 +517,11 @@ impl App for Viewer {
         let [w, h] = size;
         let resizing = chrome::resize_borders(ui, host, size);
         self.collect();
+        self.lift.poll();
+        // the desktop finished the drag of a lifted object (or never began it)
+        if self.lift.dragging && !host.dragging {
+            self.lift.drag_ended();
+        }
         // pointer movement keeps the controls up
         if (ui.mouse[0] - self.last_mouse[0]).abs() + (ui.mouse[1] - self.last_mouse[1]).abs() > 0.5 || ui.click {
             self.last_mouse = ui.mouse;
@@ -474,6 +539,8 @@ impl App for Viewer {
             if self.shown != Some(pic.id) {
                 // a new picture appears where it belongs, fading in
                 self.shown = Some(pic.id);
+                self.shown_at = Instant::now();
+                self.live.sel = None;
                 ui.snap(K_FADE, 0.0);
                 let s = match self.mode {
                     Zoom::Actual => 1.0,
@@ -497,7 +564,9 @@ impl App for Viewer {
             }
             // drag to pan (a press that began on the picture, not on the controls)
             let over_controls = ui.mouse[1] > h - 90.0 && inside(ui.mouse, [w / 2.0 - 250.0, h - 90.0, 500.0, 90.0]) && ui_a > 0.3;
-            if ui.click && !over_controls && !resizing && ui.mouse[1] > 44.0 {
+            // (a press on a line of text selects it instead: see `draw_text`)
+            let on_text = self.view_map.filter(|m| m.0 == pic.id).and_then(|(id, d, sz)| self.live.hit(id, [(ui.mouse[0] - d[0]) / d[2] * sz[0], (ui.mouse[1] - d[1]) / d[3] * sz[1]])).is_some();
+            if ui.click && !over_controls && !resizing && ui.mouse[1] > 44.0 && !on_text {
                 self.drag = Some((ui.mouse, self.pan));
             }
             if !ui.held {
@@ -528,7 +597,16 @@ impl App for Viewer {
             let (sw, sh) = (pic.w as f32 * cur, pic.h as f32 * cur);
             let dest = [w / 2.0 + shown_pan[0] - sw / 2.0, h / 2.0 + shown_pan[1] - sh / 2.0, sw, sh];
             let fade = ui.ease(K_FADE, 1.0, 12.0);
-            ui.picture(dest, pic, [0.0, 0.0, pic.w as f32, pic.h as f32], fade);
+            let src = [0.0, 0.0, pic.w as f32, pic.h as f32];
+            if host.gpu_layer {
+                // the graphics card draws it under the controls: zooming costs a quad, not a pass over every pixel
+                host.layer = Some(chebrium::picture::PictureLayer { pic: pic.clone(), dest, src, alpha: fade, ground: BG });
+            } else {
+                ui.picture(dest, pic, src, fade);
+            }
+            self.view_map = Some((pic.id, dest, [pic.w as f32, pic.h as f32]));
+            self.draw_text(ui, host, pic, dest, [w, h], over_controls || resizing);
+            self.draw_lift(ui, host, pic, dest);
         } else if let Some(p) = &path {
             let msg = match self.failed.get(p) {
                 Some(e) => trf("Cannot open this picture: {}", &[e.clone()]),
@@ -630,20 +708,17 @@ impl App for Viewer {
                     ("Modified", meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| fsops::format_time(d.as_secs())).unwrap_or_default()),
                     ("Folder", p.parent().map(|d| d.display().to_string()).unwrap_or_default()),
                 ];
-                let pw = 330.0;
-                ui.glass([w - pw - 16.0, 56.0, pw, 26.0 + lines.len() as f32 * 24.0], 14.0, 1.15);
-                for (i, (k, v)) in lines.iter().enumerate() {
-                    let y = 82.0 + i as f32 * 24.0;
-                    ui.text(w - pw, y, k, 12.0, true, [1.0; 3], 0.5, Align::Left);
-                    let v = fit_text(ui, v, 12.0, pw - 100.0);
-                    ui.text_raw(w - pw + 72.0, y, &v, 12.0, false, [1.0; 3], 0.9, Align::Left);
-                }
+                widgets::facts_panel(ui, w - 330.0 - 16.0, 56.0, 330.0, &lines);
             }
         }
 
         // ---- the right-click menu
         if let Some(at) = self.ctx {
-            let entries = [("copy", tr("Copy Picture").into_owned()), ("link", tr("Copy File Path").into_owned())];
+            let mut entries = vec![("copy", tr("Copy Picture").into_owned()), ("link", tr("Copy File Path").into_owned())];
+            let has_text = self.shown.and_then(|id| self.live.lines(id)).is_some_and(|l| !l.is_empty());
+            if has_text {
+                entries.push(("copy", tr(if self.live.selected().is_some() { "Copy Text" } else { "Copy All Text" }).into_owned()));
+            }
             let (mw, rh) = (190.0, 32.0);
             let mh = entries.len() as f32 * rh + 12.0;
             let (mx, my) = (at[0].min(w - mw - 8.0).max(8.0), at[1].min(h - mh - 8.0).max(8.0));
@@ -668,6 +743,7 @@ impl App for Viewer {
             match chosen {
                 Some(0) => self.copy_picture(host),
                 Some(1) => self.copy_path(host),
+                Some(2) => self.copy_text(host),
                 _ => {}
             }
         }
@@ -686,6 +762,212 @@ impl App for Viewer {
 }
 
 impl Viewer {
+    /// Live Text: the picture's text read a moment after it came up, an I-beam over it, a drag that selects it, the
+    /// selection lit, and a button that copies all of it.
+    fn draw_text(&mut self, ui: &mut Ui<'_>, host: &mut Host, pic: &Arc<Pic>, dest: [f32; 4], size: [f32; 2], blocked: bool) {
+        self.live.poll();
+        if self.shown_at.elapsed() > Duration::from_millis(700) {
+            let waker = self.waker.clone();
+            self.live.want(pic, &waker);
+        } else {
+            host.redraw = true;
+        }
+        let Some(lines) = self.live.lines(pic.id) else { return };
+        if lines.is_empty() {
+            return;
+        }
+        let k = dest[2] / pic.w as f32;
+        let to_pic = |p: [f32; 2]| [(p[0] - dest[0]) / k, (p[1] - dest[1]) / k];
+        let busy = ui.mods.alt || self.lift.dragging || self.lift.lifted.is_some() || blocked;
+        let hit = if busy { None } else { self.live.hit(pic.id, to_pic(ui.mouse)) };
+        if hit.is_some() || self.live.selecting {
+            host.cursor = Some(chebrium::ui::Cursor::Text);
+        }
+        if !busy {
+            if ui.double {
+                // a double click takes the whole line
+                if let Some((l, _)) = hit {
+                    self.live.sel = Some((pic.id, (l, 0), (l, lines[l].spans.len())));
+                    self.live.selecting = false;
+                }
+            } else if ui.click {
+                match hit {
+                    Some(c) => {
+                        self.live.sel = Some((pic.id, c, c));
+                        self.live.selecting = true;
+                    }
+                    None => self.live.sel = None,
+                }
+            }
+        }
+        if self.live.selecting {
+            if ui.held {
+                if let (Some(c), Some(sel)) = (self.live.nearest(pic.id, to_pic(ui.mouse)), self.live.sel.as_mut()) {
+                    sel.2 = c;
+                }
+            } else {
+                self.live.selecting = false;
+            }
+        }
+        // the selection, lit in the accent colour
+        let accent = ui.accent;
+        for r in self.live.selected_rects(pic.id) {
+            ui.fill([dest[0] + r[0] * k, dest[1] + r[1] * k, r[2] * k, r[3] * k], 3.0, accent, 0.38);
+        }
+        // a button (with the controls) that copies all the text
+        let ui_a = ui.ease(K_UI, if self.last_move.elapsed() < IDLE { 1.0 } else { 0.0 }, 9.0);
+        if ui_a > 0.05 && !self.lift.dragging {
+            let label = tr("Copy text").into_owned();
+            let tw = ui.measure_raw(&label, 12.5, false) + 30.0;
+            // right of the pill of buttons at the bottom, or above it when the window is narrow
+            let [w, h] = size;
+            let beside = w - tw - 16.0 > w / 2.0 + 250.0 + 8.0;
+            let r = if beside { [w - tw - 16.0, h - 58.0, tw, 30.0] } else { [w - tw - 16.0, h - 130.0, tw, 30.0] };
+            // (a dark ground under the glass: white letters must read over a white page too)
+            ui.fill(r, 15.0, [0.0; 3], 0.55 * ui_a);
+            ui.glass(r, 15.0, 1.2);
+            let hot = ui.hit(r);
+            if hot {
+                ui.fill(r, 15.0, [1.0; 3], 0.12);
+                host.cursor = Some(chebrium::ui::Cursor::Pointer);
+            }
+            ui.text_raw(r[0] + 15.0, r[1] + 19.5, &label, 12.5, false, [1.0; 3], 0.92 * ui_a, Align::Left);
+            if hot && ui.click {
+                self.live.sel = None;
+                if let Some(all) = self.live.all(pic.id) {
+                    host.copy = Some(all);
+                    self.note = tr("Text copied").into_owned();
+                    self.touch();
+                }
+            }
+        }
+    }
+
+    /// The selected text (or, with none selected, all the picture's text) on the clipboard.
+    fn copy_text(&mut self, host: &mut Host) {
+        let text = self.live.selected().or_else(|| self.shown.and_then(|id| self.live.all(id)));
+        match text {
+            Some(t) => {
+                host.copy = Some(t);
+                self.note = tr("Text copied").into_owned();
+            }
+            None => self.note = tr("No text in this picture").into_owned(),
+        }
+        self.touch();
+        host.redraw = true;
+    }
+
+    /// Alt + drag: getting ready while Alt is held, the lifted object over the dimmed picture, the drag handed to the
+    /// desktop once it is pulled away, a click's copy.
+    fn draw_lift(&mut self, ui: &mut Ui<'_>, host: &mut Host, pic: &Arc<Pic>, dest: [f32; 4]) {
+        let over = inside(ui.mouse, dest);
+        // another picture: what was lifted from the last one goes
+        if self.lift.lifted.as_ref().is_some_and(|l| l.id != pic.id) || self.lift.pressed_on().is_some_and(|id| id != pic.id) {
+            self.lift.cancel();
+        }
+        // holding Alt over the picture readies it; once the feature was used, every picture shown is readied
+        if (ui.mods.alt && over) || self.lift.used {
+            let waker = self.waker.clone();
+            self.lift.prepare(pic, &waker);
+        }
+        let k = dest[2] / pic.w as f32;
+        let to_pic = |p: [f32; 2]| [(p[0] - dest[0]) / k, (p[1] - dest[1]) / k];
+        if let Some(d) = self.lift.start_drag(host.scale.max(1.0), k, to_pic(ui.mouse)) {
+            host.start_drag = Some(d);
+        }
+        // a click: the object on the clipboard as soon as its full-size copy is made
+        if self.lift.copy_pending {
+            if let Some(png) = self.lift.lifted.as_ref().and_then(|l| l.png.get()) {
+                self.lift.copy_pending = false;
+                if png.is_empty() {
+                    self.note = tr("Could not copy the object").into_owned();
+                } else {
+                    host.copy_image = Some(png.to_vec());
+                    self.note = tr("Object copied").into_owned();
+                }
+                self.touch();
+            }
+            host.redraw = true;
+        }
+        // a copied object fades back into the picture a moment after Alt is let go (while it is held, Shift + click
+        // adds more to it, and a press on it drags it)
+        if !ui.mods.alt && !self.lift.copy_pending && !self.lift.dragging && !self.lift.waiting() && self.lift.lifted.as_ref().is_some_and(|l| l.at.elapsed() > Duration::from_millis(900)) && self.lift.pressed_on().is_none() {
+            self.lift.lifted = None;
+        }
+        // the outline of what is under the pointer, once it rests with Alt held
+        if ui.mods.alt && over && self.lift.ready(pic.id) && self.lift.pressed_on().is_none() && !self.lift.dragging {
+            if self.last_move.elapsed() > Duration::from_millis(120) {
+                let waker = self.waker.clone();
+                self.lift.hover_at(pic, to_pic(ui.mouse), &waker);
+            } else {
+                // frames keep coming until the pointer has been still long enough to ask
+                host.redraw = true;
+            }
+        } else if !ui.mods.alt || !over {
+            self.lift.unhover();
+        }
+        if let Some(hv) = self.lift.hover.as_ref().filter(|h| h.id == pic.id) {
+            let t = ui.ease(K_HOVER, 1.0, 12.0);
+            let s = hv.step * k;
+            let r = [dest[0] + (hv.origin[0] - hv.pad * hv.step) * k, dest[1] + (hv.origin[1] - hv.pad * hv.step) * k, hv.rim.w as f32 * s, hv.rim.h as f32 * s];
+            // a light that runs softly brighter and dimmer along the edge
+            let pulse = 0.85 + 0.15 * (hv.at.elapsed().as_secs_f32() * 2.6).sin();
+            ui.picture(r, &hv.rim, [0.0, 0.0, hv.rim.w as f32, hv.rim.h as f32], t * pulse);
+            host.redraw = true;
+        } else {
+            ui.snap(K_HOVER, 0.0);
+        }
+
+        if let Some(l) = &self.lift.lifted {
+            if self.lift_seen != Some(l.at) {
+                self.lift_seen = Some(l.at);
+                ui.snap(K_LIFT, 0.0);
+            }
+            let t = ui.ease(K_LIFT, 1.0, 10.0);
+            // the rest of the picture steps back
+            ui.fill(dest, 0.0, [0.0; 3], 0.42 * t);
+            let (pw, ph) = (l.preview.w as f32 * l.step * k, l.preview.h as f32 * l.step * k);
+            let grow = 1.0 + 0.035 * t;
+            let (cx, cy) = (dest[0] + l.origin[0] * k + pw / 2.0, dest[1] + l.origin[1] * k + ph / 2.0);
+            let r = [cx - pw * grow / 2.0, cy - ph * grow / 2.0, pw * grow, ph * grow];
+            let pad = l.pad * l.step * k * grow;
+            let hr = [r[0] - pad, r[1] - pad, r[2] + 2.0 * pad, r[3] + 2.0 * pad];
+            // a glow that breathes along the rim while it is held
+            let pulse = 0.78 + 0.22 * (l.at.elapsed().as_secs_f32() * 3.2).sin();
+            let ghost = if self.lift.dragging { 0.3 } else { 1.0 };
+            ui.picture(hr, &l.halo, [0.0, 0.0, l.halo.w as f32, l.halo.h as f32], 0.85 * t * pulse * ghost);
+            ui.picture(r, &l.preview, [0.0, 0.0, l.preview.w as f32, l.preview.h as f32], ghost);
+            host.redraw = true;
+            // several objects lifted together: how many, under them
+            if l.count > 1 && !self.lift.dragging {
+                let line = trf("{} objects", &[l.count.to_string()]);
+                let tw = ui.measure_raw(&line, 12.5, false) + 28.0;
+                let (x, y) = ((r[0] + r[2] / 2.0 - tw / 2.0).max(dest[0] + 8.0), (r[1] + r[3] + 10.0).min(dest[1] + dest[3] - 36.0));
+                ui.glass([x, y, tw, 28.0], 14.0, 1.2);
+                ui.text_raw(x + 14.0, y + 18.5, &line, 12.5, false, [1.0; 3], 0.92, Align::Left);
+            }
+        }
+
+        // a note at the pointer while the models are on their way
+        let busy = self.lift.waiting() || (ui.mods.alt && over && !self.lift.ready(pic.id));
+        let line = match &self.lift.status {
+            lift::Status::Failed(e) if ui.mods.alt || self.lift.waiting() => Some(trf("Cannot lift objects: {}", &[e.chars().take(80).collect()])),
+            lift::Status::Busy(s) if busy => Some(tr(s).into_owned()),
+            _ if self.lift.waiting() => Some(tr("Lifting…").into_owned()),
+            _ => None,
+        };
+        if let Some(line) = line {
+            let tw = ui.measure_raw(&line, 12.5, false) + 28.0;
+            let (x, y) = ((ui.mouse[0] + 16.0).min(dest[0] + dest[2] - tw).max(8.0), ui.mouse[1] + 20.0);
+            ui.glass([x, y, tw, 28.0], 14.0, 1.2);
+            ui.text_raw(x + 14.0, y + 18.5, &line, 12.5, false, [1.0; 3], 0.92, Align::Left);
+            host.redraw = true;
+        }
+        if ui.mods.alt && over && self.lift.ready(pic.id) && !self.lift.dragging {
+            host.cursor = Some(chebrium::ui::Cursor::Pointer);
+        }
+    }
+
     /// The picture on the screen as PNG on the clipboard.
     fn copy_picture(&mut self, host: &mut Host) {
         let Some(path) = self.current().cloned() else { return };
@@ -732,19 +1014,20 @@ impl Viewer {
     }
 }
 
-fn fit_text(ui: &mut Ui<'_>, text: &str, size: f32, max: f32) -> String {
-    if ui.measure_raw(text, size, false) <= max {
-        return text.to_string();
+/// What to open, from the command line: a path with spaces that was not quoted arrives in pieces, which are put back
+/// together when the first piece alone is no file.
+fn picture_arg(args: Vec<String>) -> Option<PathBuf> {
+    let first = PathBuf::from(args.first()?);
+    if first.exists() || args.len() == 1 {
+        return Some(first);
     }
-    let mut s = text.to_string();
-    while !s.is_empty() && ui.measure_raw(&format!("…{s}"), size, false) > max {
-        s.remove(0);
-    }
-    format!("…{s}")
+    let joined = PathBuf::from(args.join(" "));
+    Some(if joined.exists() { joined } else { first })
 }
 
 fn main() {
-    let arg = std::env::args().nth(1).map(PathBuf::from);
+    memrium_de::cutout::preload();
+    let arg = picture_arg(std::env::args().skip(1).collect());
     app::run(Config::new("Memrium Pictures", "memrium-view").size(1100, 720).min_size(420, 320).decorations(Decorations::Client), Viewer::new(arg));
 }
 
