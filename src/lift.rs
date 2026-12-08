@@ -1,12 +1,12 @@
 //! Alt + drag: lift the object under the pointer out of the picture and drag it to another program (a chat, a
 //! document, the desktop); Alt + click copies it, Alt + Shift + click adds another object to the one lifted. While Alt
 //! is held, the object under a resting pointer is outlined before any click. The models (MobileSAM, see
-//! `memrium_de::cutout`) run on a worker thread: it looks at a picture once (about a second), then answers each point
+//! `memrium_core::cutout`) run on a worker thread: it looks at a picture once (about a second), then answers each point
 //! in a fraction of one.
 
 use chebrium::app::{DragIcon, DragOut, Waker};
 use chebrium::picture::Pic;
-use memrium_de::cutout::{self, Embedding, Segmenter, Selection};
+use memrium_core::cutout::{self, Embedding, Segmenter, Selection};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};

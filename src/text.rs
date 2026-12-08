@@ -1,9 +1,9 @@
-//! Live Text: the text in the picture, read on a worker thread (`memrium_de::ocr`) once the picture has been on show a
+//! Live Text: the text in the picture, read on a worker thread (`memrium_core::ocr`) once the picture has been on show a
 //! moment, and selectable by dragging over it like text in a document; Ctrl+C copies what is selected.
 
 use chebrium::app::Waker;
 use chebrium::picture::Pic;
-use memrium_de::{cutout, ocr};
+use memrium_core::{cutout, ocr};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
