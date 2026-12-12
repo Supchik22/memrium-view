@@ -15,3 +15,9 @@ chebrium = { git = "https://github.com/Supchik22/chebrium" }
 memrium-core = { git = "https://github.com/Supchik22/memrium-core" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico"] }
 resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
+memrium-vision = { git = "https://github.com/Supchik22/memrium-core" }
+
+[patch.crates-io]
+vello_api = { git = "https://github.com/Supchik22/memrium" }
+vello_common = { git = "https://github.com/Supchik22/memrium" }
+vello_cpu = { git = "https://github.com/Supchik22/memrium" }

@@ -1026,7 +1026,7 @@ fn picture_arg(args: Vec<String>) -> Option<PathBuf> {
 }
 
 fn main() {
-    memrium_core::cutout::preload();
+    memrium_vision::cutout::preload();
     let arg = picture_arg(std::env::args().skip(1).collect());
     app::run(Config::new("Memrium Pictures", "memrium-view").size(1100, 720).min_size(420, 320).decorations(Decorations::Client), Viewer::new(arg));
 }
