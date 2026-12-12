@@ -15,4 +15,4 @@ cargo run --release
 The first build is slow: the dependencies (Chebrium and the Memrium shell library) are fetched from GitHub. To build the
 whole desktop at once, use [memrium-desktop](https://github.com/Supchik22/memrium-desktop).
 
-License: MIT.
+License: [GPL 3.0 or later](LICENSE).
