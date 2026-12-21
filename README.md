@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="icon-dark.png">
+    <img src="icon.png" width="128" height="128" alt="memrium-view">
+  </picture>
+</p>
+
 # memrium-view
 
 An image viewer with gliding zoom and neighbour preloading.
