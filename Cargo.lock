@@ -262,7 +262,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 [[package]]
 name = "biformis"
 version = "0.1.0"
-source = "git+https://github.com/Supchik22/memrium-core#cc6d60e993ac946b91f3fe7f7fa18f458fa97b8c"
+source = "git+https://github.com/Supchik22/memrium-core#b2f1d4ecba742b14e2780bf1d79849f5c4a4360f"
 dependencies = [
  "biformis-macros",
  "bytemuck",
@@ -273,7 +273,7 @@ dependencies = [
 [[package]]
 name = "biformis-macros"
 version = "0.1.0"
-source = "git+https://github.com/Supchik22/memrium-core#cc6d60e993ac946b91f3fe7f7fa18f458fa97b8c"
+source = "git+https://github.com/Supchik22/memrium-core#b2f1d4ecba742b14e2780bf1d79849f5c4a4360f"
 dependencies = [
  "naga",
  "proc-macro2",
@@ -1747,7 +1747,7 @@ dependencies = [
 [[package]]
 name = "memrium-core"
 version = "0.1.0"
-source = "git+https://github.com/Supchik22/memrium-core#cc6d60e993ac946b91f3fe7f7fa18f458fa97b8c"
+source = "git+https://github.com/Supchik22/memrium-core#b2f1d4ecba742b14e2780bf1d79849f5c4a4360f"
 dependencies = [
  "bzip2",
  "chebrium",
@@ -1790,7 +1790,7 @@ dependencies = [
 [[package]]
 name = "memrium-vision"
 version = "0.1.0"
-source = "git+https://github.com/Supchik22/memrium-core#cc6d60e993ac946b91f3fe7f7fa18f458fa97b8c"
+source = "git+https://github.com/Supchik22/memrium-core#b2f1d4ecba742b14e2780bf1d79849f5c4a4360f"
 dependencies = [
  "image",
  "libc",
@@ -2888,7 +2888,7 @@ dependencies = [
 [[package]]
 name = "sommerso-engine"
 version = "0.1.0"
-source = "git+https://github.com/Supchik22/memrium-core#cc6d60e993ac946b91f3fe7f7fa18f458fa97b8c"
+source = "git+https://github.com/Supchik22/memrium-core#b2f1d4ecba742b14e2780bf1d79849f5c4a4360f"
 dependencies = [
  "biformis",
  "bytemuck",
@@ -3538,7 +3538,7 @@ dependencies = [
 [[package]]
 name = "vello_api"
 version = "0.0.7"
-source = "git+https://github.com/Supchik22/memrium#133e20cf9350a8da65e0e3460717ae9523d510bc"
+source = "git+https://github.com/Supchik22/memrium#610774d19614b48288ad4c8841d4c43a96a5f04e"
 dependencies = [
  "bytemuck",
  "peniko",
@@ -3547,7 +3547,7 @@ dependencies = [
 [[package]]
 name = "vello_common"
 version = "0.0.7"
-source = "git+https://github.com/Supchik22/memrium#133e20cf9350a8da65e0e3460717ae9523d510bc"
+source = "git+https://github.com/Supchik22/memrium#610774d19614b48288ad4c8841d4c43a96a5f04e"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -3564,7 +3564,7 @@ dependencies = [
 [[package]]
 name = "vello_cpu"
 version = "0.0.7"
-source = "git+https://github.com/Supchik22/memrium#133e20cf9350a8da65e0e3460717ae9523d510bc"
+source = "git+https://github.com/Supchik22/memrium#610774d19614b48288ad4c8841d4c43a96a5f04e"
 dependencies = [
  "bytemuck",
  "hashbrown 0.16.1",
